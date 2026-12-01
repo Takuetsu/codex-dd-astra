@@ -1,8 +1,16 @@
 use super::*;
+use crate::adaptive_complexity::AdaptiveComplexityClass;
+use crate::adaptive_complexity::AdaptiveImplementationPhase;
+use crate::app_server_session::TurnPermissionsOverride;
 use crate::chatwidget::UserMessage;
+use app_test_support::MockResponsesConfig;
+use app_test_support::create_mock_responses_server_repeating_assistant;
+use codex_app_server_client::AppServerEvent;
+use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::CodexErrorInfo;
 use codex_app_server_protocol::ErrorNotification;
 use codex_app_server_protocol::ThreadGoalStatus;
+use codex_app_server_protocol::UserInput;
 use codex_protocol::models::ManagedFileSystemPermissions;
 use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemPath;
@@ -10,6 +18,7 @@ use codex_protocol::permissions::FileSystemSandboxEntry;
 use codex_protocol::permissions::FileSystemSpecialPath;
 use codex_protocol::permissions::NetworkSandboxPolicy;
 use pretty_assertions::assert_eq;
+use std::time::Duration;
 
 #[tokio::test]
 async fn worktree_creation_event_requires_feature() -> Result<()> {
@@ -192,6 +201,172 @@ async fn turn_start_failure_is_shown_without_exiting() -> Result<()> {
     ");
 
     app_server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn codexdd_candidate_approval_updates_live_tui_source_pin() -> Result<()> {
+    let checkout = tempfile::tempdir()?;
+    let root = checkout.path();
+    let git = |args: &[&str]| -> Result<String> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "fixture Git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().to_string())
+    };
+    git(&["init", "-q"])?;
+    git(&["config", "user.name", "CodexDD candidate test"])?;
+    git(&["config", "user.email", "codexdd@example.invalid"])?;
+    git(&["commit", "--allow-empty", "--no-gpg-sign", "-qm", "base"])?;
+    let base_sha = git(&["rev-parse", "HEAD"])?;
+
+    let backend = create_mock_responses_server_repeating_assistant("complete").await;
+    let home = tempfile::tempdir()?;
+    MockResponsesConfig::new(&backend.uri()).write(home.path())?;
+    let config = ConfigBuilder::default()
+        .codex_home(home.path().to_path_buf())
+        .harness_overrides(ConfigOverrides {
+            cwd: Some(root.to_path_buf()),
+            ..Default::default()
+        })
+        .build()
+        .await?;
+    let mut server = crate::start_embedded_app_server_for_picker(&config).await?;
+    let mut started = server.start_thread(&config).await?;
+    let thread_id = started.session.thread_id;
+    let model = started.session.model.clone();
+    let assignment = format!(
+        "[adaptive_worker]\nrole = \"implementation\"\nauthorized_scope = \"isolated source packet\"\ntask_kind = \"source_change\"\nsource_root = '{}'\nsource_sha = \"{base_sha}\"\n\nWork only on the isolated candidate.",
+        root.display(),
+    );
+    let text_input = |text| {
+        vec![UserInput::Text {
+            text,
+            text_elements: Vec::new(),
+        }]
+    };
+    // Establish an existing Worker on both sides before exercising the later
+    // owner approval through the ordinary App submission route.
+    let initial_turn = server
+        .turn_start(
+            thread_id,
+            uuid::Uuid::new_v4().to_string(),
+            text_input(assignment.clone()),
+            None,
+            root.to_path_buf(),
+            None,
+            None,
+            TurnPermissionsOverride::Preserve,
+            &[],
+            model.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await?;
+    time::timeout(Duration::from_secs(45), async {
+        while let Some(event) = server.next_event().await {
+            if let AppServerEvent::ServerNotification(notification) = event
+                && let ServerNotification::TurnCompleted(done) = *notification
+                && done.thread_id == thread_id.to_string()
+                && done.turn.id == initial_turn.turn.id
+            {
+                return;
+            }
+        }
+        panic!("app-server closed before the first turn completed");
+    })
+    .await?;
+    let state = &mut started.session.adaptive_effort;
+    assert!(state.observe_worker_assignment_text(&assignment).unwrap());
+    state.enabled = true;
+    state.complexity_class = Some(AdaptiveComplexityClass::Standard);
+    state.implementation_phase = Some(AdaptiveImplementationPhase::MechanicalValidation);
+
+    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    app.local_settings = crate::local_settings::LocalSettings::from(&config);
+    app.config = config;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.replace_chat_widget_with_app_server_thread(
+        &mut tui,
+        started,
+        session_lifecycle::ThreadAttachPresentation::Fresh,
+        /*initial_user_message*/ None,
+    )
+    .await?;
+    assert!(
+        app.chat_widget
+            .adaptive_implementation_mechanical_validation_active()
+    );
+
+    std::fs::write(root.join("candidate.txt"), "candidate content")?;
+    git(&["add", "candidate.txt"])?;
+    git(&["commit", "--no-gpg-sign", "-qm", "candidate"])?;
+    let candidate_sha = git(&["rev-parse", "HEAD"])?;
+    let approval = AppCommand::user_turn(
+        uuid::Uuid::new_v4().to_string(),
+        text_input(format!(
+            "[codexdd_candidate]\nprevious_sha = \"{base_sha}\"\ncandidate_sha = \"{candidate_sha}\"\n\nApprove this exact candidate."
+        )),
+        root.to_path_buf(),
+        AskForApproval::Never,
+        None,
+        model,
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let dirty_path = root.join("untracked.txt");
+    std::fs::write(&dirty_path, "must be preserved")?;
+    let rejection = app
+        .try_submit_active_thread_op_via_app_server(&mut server, thread_id, &approval)
+        .await
+        .expect_err("Core must reject a dirty candidate");
+    assert!(format!("{rejection:#}").contains("candidate is dirty"));
+    assert_eq!(std::fs::read_to_string(&dirty_path)?, "must be preserved");
+    std::fs::remove_file(dirty_path)?;
+
+    assert!(
+        app.try_submit_active_thread_op_via_app_server(&mut server, thread_id, &approval)
+            .await?
+    );
+    time::timeout(Duration::from_secs(45), async {
+        while let Some(event) = server.next_event().await {
+            app.handle_app_server_event(&server, event).await;
+            while let Some(event) = app
+                .active_thread_rx
+                .as_mut()
+                .and_then(|rx| rx.try_recv().ok())
+            {
+                app.handle_thread_event_now(event);
+            }
+            if app
+                .chat_widget
+                .adaptive_effort_for_test()
+                .assignment_preflight
+                .as_ref()
+                .is_some_and(|pin| pin.source_sha == candidate_sha)
+            {
+                return;
+            }
+        }
+        panic!("app-server closed before the TUI received the approved source pin");
+    })
+    .await?;
+    server.shutdown().await?;
     Ok(())
 }
 
