@@ -2,8 +2,10 @@ use super::*;
 use crate::adaptive_budget::AdaptiveBudgetMode;
 use crate::adaptive_complexity::AdaptiveComplexityClass;
 use crate::adaptive_complexity::AdaptiveImplementationPhase;
+use crate::adaptive_gate_prerequisites::AdaptiveRequiredGate;
 use crate::adaptive_policy::AdaptiveEffort;
 use crate::adaptive_policy::AdaptiveFamily;
+use crate::adaptive_worker::AdaptiveWorkerRole;
 use crate::adaptive_worker::AdaptiveWorkflowTerminal;
 use crate::app_server_session::TurnPermissionsOverride;
 use crate::chatwidget::UserMessage;
@@ -221,7 +223,8 @@ async fn codexdd_candidate_approval_updates_live_tui_source_pin() -> Result<()> 
 
 #[cfg(windows)]
 #[tokio::test]
-async fn codexdd_candidate_approval_repairs_one_native_failure_and_retests() -> Result<()> {
+async fn codexdd_candidate_approval_adaptive_trusted_signal_hands_repair_to_validator() -> Result<()>
+{
     Box::pin(run_candidate_approval_fixture(true)).await
 }
 
@@ -250,6 +253,7 @@ async fn run_candidate_approval_fixture(verify_repair: bool) -> Result<()> {
         for (file, profile) in [
             ("codexdd-test-workpacket.ps1", "work-packet"),
             ("codexdd-test-targeted.ps1", "targeted"),
+            ("codexdd-test-independent.ps1", "independent-review"),
         ] {
             std::fs::write(
                 root.join("scripts").join(file),
@@ -303,6 +307,9 @@ async fn run_candidate_approval_fixture(verify_repair: bool) -> Result<()> {
             candidate_fixture_tool("repaired-work-packet", "run_codexdd_validation", r#"{"profile":"work_packet"}"#),
             candidate_fixture_tool("ready-for-validation", "report_adaptive_signal", r#"{"kind":"ready_for_validation","evidence_refs":["targeted-retest","repaired-work-packet"]}"#),
             acknowledgement("retest-complete"),
+            candidate_fixture_tool("independent-review", "run_codexdd_independent_validation", r#"{"profile":"independent_review"}"#),
+            candidate_fixture_tool("ready-for-owner-qa", "report_adaptive_signal", r#"{"kind":"ready_for_owner_qa","evidence_refs":["independent-review"]}"#),
+            acknowledgement("review-complete"),
         ]);
     }
     let backend = create_mock_responses_server_sequence_unchecked(sequence).await;
@@ -333,7 +340,7 @@ async fn run_candidate_approval_fixture(verify_repair: bool) -> Result<()> {
     let thread_id = started.session.thread_id;
     let model = started.session.model.clone();
     let assignment = format!(
-        "[adaptive_worker]\nrole = \"implementation\"\nauthorized_scope = \"isolated source packet\"\ntask_kind = \"source_change\"\nsource_root = '{}'\nsource_sha = \"{base_sha}\"\n\nWork only on the isolated candidate.",
+        "[adaptive_worker]\nrole = \"implementation\"\nauthorized_scope = \"isolated source packet\"\ntask_kind = \"source_change\"\nsource_root = '{}'\nsource_sha = \"{base_sha}\"\nrequired_gates = [{{ kind = \"source_profile\", profile = \"work_packet\" }}, {{ kind = \"independent_validation\" }}]\n\nWork only on the isolated candidate.",
         root.display(),
     );
     let text_input = |text| {
@@ -519,12 +526,18 @@ async fn run_candidate_approval_fixture(verify_repair: bool) -> Result<()> {
         );
         drive_candidate_fixture_turn(&mut app, &mut server, thread_id).await?;
         assert_candidate_fixture_source(&app, &repaired_sha);
+        let state = app.chat_widget.adaptive_effort_for_test();
         assert_eq!(
-            app.chat_widget
-                .adaptive_effort_for_test()
-                .validation_repair_cycles_used,
-            1
+            state
+                .gate_ledger
+                .as_ref()
+                .expect("rebound owner gate ledger")
+                .outstanding(&state.evidence_registry)
+                .len(),
+            2,
+            "the new SHA must start with both gates pending"
         );
+        assert_eq!(state.validation_repair_cycles_used, 1);
         assert!(
             app.chat_widget
                 .adaptive_implementation_mechanical_validation_active()
@@ -565,8 +578,99 @@ async fn run_candidate_approval_fixture(verify_repair: bool) -> Result<()> {
         );
         assert!(!state.validation_targeted_retest_required);
         assert!(state.pending_attempt.is_none());
+        Box::pin(verify_candidate_fixture_review(
+            &mut app,
+            &mut server,
+            &mut tui,
+            &mut events,
+            thread_id,
+            &repaired_sha,
+        ))
+        .await?;
     }
     server.shutdown().await?;
+    Ok(())
+}
+
+async fn verify_candidate_fixture_review(
+    app: &mut App,
+    server: &mut AppServerSession,
+    tui: &mut crate::tui::Tui,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    implementation: ThreadId,
+    repaired_sha: &str,
+) -> Result<()> {
+    let mut handoffs = std::iter::from_fn(|| events.try_recv().ok())
+        .filter(|event| matches!(event, AppEvent::StartAutomaticValidation { .. }));
+    let handoff = handoffs.next().expect("automatic Validator handoff");
+    assert!(handoffs.next().is_none(), "duplicate Validator handoff");
+    let AppEvent::StartAutomaticValidation {
+        origin_thread_id,
+        source_sha,
+        ..
+    } = &handoff
+    else {
+        unreachable!("only automatic Validator handoffs were selected");
+    };
+    assert_eq!(*origin_thread_id, implementation);
+    assert_eq!(source_sha, repaired_sha);
+    app.handle_event(tui, server, handoff).await?;
+
+    let validator = app.chat_widget.thread_id().expect("fresh Validator thread");
+    assert_ne!(validator, implementation);
+    assert_candidate_fixture_source(app, repaired_sha);
+    let state = app.chat_widget.adaptive_effort_for_test();
+    assert_eq!(state.review_origin_thread_id, Some(implementation));
+    assert_eq!(state.worker_context.role, AdaptiveWorkerRole::Validation);
+    assert_eq!(state.workflow_terminal, None);
+    let ledger = state.gate_ledger.as_ref().expect("owner gate requirements");
+    assert_eq!(
+        ledger
+            .outstanding(&state.evidence_registry)
+            .into_iter()
+            .map(|gate| gate.gate)
+            .collect::<Vec<_>>(),
+        vec![AdaptiveRequiredGate::IndependentValidation]
+    );
+
+    let mut assignments =
+        std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| match event {
+            AppEvent::CodexOp(op @ AppCommand::UserTurn { .. }) => Some(op),
+            AppEvent::SubmitThreadOp {
+                thread_id,
+                op: op @ AppCommand::UserTurn { .. },
+            } if thread_id == validator => Some(op),
+            _ => None,
+        });
+    let assignment = assignments.next().expect("automatic Validator assignment");
+    assert!(
+        assignments.next().is_none(),
+        "duplicate Validator assignment"
+    );
+    assert!(
+        app.try_submit_active_thread_op_via_app_server(server, validator, &assignment)
+            .await?
+    );
+    let items = drive_candidate_fixture_turn(app, server, validator).await?;
+    check_candidate_fixture_receipt(
+        &items,
+        "independent-review",
+        "independent_review",
+        repaired_sha,
+        true,
+    );
+    let state = app.chat_widget.adaptive_effort_for_test();
+    assert_eq!(
+        state.workflow_terminal,
+        Some(AdaptiveWorkflowTerminal::ReadyForOwnerQa)
+    );
+    assert!(
+        state
+            .gate_ledger
+            .as_ref()
+            .expect("owner gate requirements")
+            .ready_for_owner_qa(&state.evidence_registry)
+    );
     Ok(())
 }
 
@@ -670,12 +774,23 @@ fn check_candidate_fixture_receipt(
 }
 
 fn assert_candidate_fixture_source(app: &App, sha: &str) {
-    let pin = app
-        .chat_widget
-        .adaptive_effort_for_test()
+    let state = app.chat_widget.adaptive_effort_for_test();
+    let pin = state
         .assignment_preflight
-        .as_ref();
-    assert_eq!(pin.map(|pin| pin.source_sha.as_str()), Some(sha));
+        .as_ref()
+        .expect("approved source pin");
+    assert_eq!(pin.source_sha, sha);
+    assert!(
+        state
+            .gate_ledger
+            .as_ref()
+            .expect("owner gate manifest")
+            .matches_authorized_source(
+                state.worker_context.authorized_scope.as_deref().unwrap(),
+                Path::new(&pin.source_root),
+                sha,
+            )
+    );
 }
 
 fn next_candidate_fixture_successor(

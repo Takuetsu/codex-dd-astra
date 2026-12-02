@@ -490,6 +490,24 @@ impl AdaptiveGateLedger {
                 .is_some_and(|selected| selected == self.root)
     }
 
+    /// Keep the owner's requirements when Core approves a clean descendant.
+    /// Results on the previous SHA cannot satisfy gates on the new SHA.
+    pub(crate) fn for_approved_descendant(
+        &self,
+        scope: &str,
+        root: &Path,
+        previous_sha: &str,
+        candidate_sha: &str,
+    ) -> Result<Self, String> {
+        if !self.matches_authorized_source(scope, root, previous_sha) {
+            return Err(
+                "SETUP_BLOCKED: owner gate ledger does not match the previous candidate"
+                    .to_string(),
+            );
+        }
+        Self::new(scope, root, candidate_sha, self.required.clone())
+    }
+
     /// A model-selected generic command cannot substitute for the exact
     /// independent Core receipt in the terminal signal's evidence references.
     pub(crate) fn independent_review_referenced_by(
