@@ -78,6 +78,19 @@ jobs:
       - name: TUI trusted adaptive signal tests
         run: cargo test -p codex-tui adaptive_trusted_signal --lib --no-fail-fast
 
+      - name: Windows candidate approval, repair, and independent review
+        if: github.event_name == 'pull_request' && github.head_ref == 'dd/codexdd-v0.4.6-candidate-approval'
+        shell: pwsh
+        env:
+          RUST_MIN_STACK: "16777216"
+        run: |
+          $results = & cargo test --locked -p codex-tui --lib codexdd_candidate_approval_ -- --test-threads=1
+          $result = $LASTEXITCODE
+          $results | Write-Host
+          if ($result -ne 0 -or ($results -join "`n") -notmatch '2 passed; 0 failed;') {
+            throw 'Expected both native candidate approval regressions to pass'
+          }
+
       - name: Check for a clean worktree
         if: always() && !cancelled()
         uses: ./.github/actions/check-clean-worktree

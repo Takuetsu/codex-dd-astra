@@ -419,14 +419,31 @@ impl ChatWidget {
             && self.remote_connection.is_none()
             && matches!(&self.codex_op_target, CodexOpTarget::AppEvent)
         {
+            let previous = self.adaptive_effort.assignment_preflight.as_ref();
             match crate::adaptive_worker::reconcile_core_candidate_preflight(
-                self.adaptive_effort.assignment_preflight.as_ref(),
+                previous,
                 &self.adaptive_effort.worker_context,
                 self.adaptive_effort.worker_assignment_locked,
                 &worker,
                 self.config.cwd.as_path(),
             ) {
                 Ok(Some(pin)) => {
+                    if let (Some(ledger), Some(previous)) =
+                        (self.adaptive_effort.gate_ledger.as_mut(), previous)
+                    {
+                        match ledger.for_approved_descendant(
+                            &worker.authorized_scope,
+                            Path::new(&pin.source_root),
+                            &previous.source_sha,
+                            &pin.source_sha,
+                        ) {
+                            Ok(rebound) => *ledger = rebound,
+                            Err(blocker) => {
+                                self.add_error_message(blocker);
+                                return;
+                            }
+                        }
+                    }
                     self.adaptive_effort.assignment_preflight = Some(pin);
                     self.save_adaptive_effort_for_current_thread();
                 }

@@ -789,7 +789,6 @@ impl App {
                 final_output_json_schema,
                 collaboration_mode,
             } => {
-                let mut should_start_turn = true;
                 if let Some(turn_id) = self.active_turn_id_for_thread(thread_id).await {
                     let mut steer_turn_id = turn_id;
                     let mut retried_after_turn_mismatch = false;
@@ -828,7 +827,6 @@ impl App {
                                             let mut store = channel.store.lock().await;
                                             store.clear_active_turn_id();
                                         }
-                                        should_start_turn = true;
                                         break;
                                     }
                                     Some(ActiveTurnSteerRace::ExpectedTurnMismatch {
@@ -866,7 +864,18 @@ impl App {
                         }
                     }
                 }
-                if should_start_turn {
+                let response = if let [UserInput::Text { text, .. }] = items.as_slice()
+                    && text.lines().map(str::trim).find(|line| !line.is_empty())
+                        == Some("[codexdd_candidate]")
+                {
+                    app_server
+                        .turn_start_candidate_authorization(
+                            thread_id,
+                            client_user_message_id.clone(),
+                            items.to_vec(),
+                        )
+                        .await?
+                } else {
                     let enabled = self.chat_widget.daybreak_enabled
                         && !self.chat_widget.side_conversation_active()
                         && !self.side_threads.contains_key(&thread_id);
@@ -950,7 +959,7 @@ impl App {
                         explicit_profile
                             .and_then(RuntimePermissionProfileOverride::turn_permission_profile),
                     );
-                    let response = app_server
+                    app_server
                         .turn_start(
                             thread_id,
                             client_user_message_id.clone(),
@@ -969,14 +978,14 @@ impl App {
                             final_output_json_schema.clone(),
                             cyber_access_program.map(Into::into),
                         )
-                        .await?;
-                    if self.active_thread_id == Some(thread_id)
-                        && self.chat_widget.thread_id() == Some(thread_id)
-                    {
-                        crate::startup_recovery::acknowledged(client_user_message_id);
-                        self.chat_widget
-                            .record_safety_buffering_turn(response.turn.id, op);
-                    }
+                        .await?
+                };
+                if self.active_thread_id == Some(thread_id)
+                    && self.chat_widget.thread_id() == Some(thread_id)
+                {
+                    crate::startup_recovery::acknowledged(client_user_message_id);
+                    self.chat_widget
+                        .record_safety_buffering_turn(response.turn.id, op);
                 }
                 Ok(true)
             }

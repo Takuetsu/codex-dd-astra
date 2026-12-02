@@ -17,6 +17,8 @@ use crate::adaptive_policy::AdaptiveOutcomeSignal;
 use crate::adaptive_policy::AdaptiveRoute;
 use crate::adaptive_policy::classify_outcome;
 use crate::adaptive_policy::stronger_route;
+use crate::adaptive_worker::AdaptiveTaskKind;
+use crate::adaptive_worker::AdaptiveWorkerRole;
 use crate::chatwidget::adaptive_effort::AdaptivePendingAttempt;
 use crate::chatwidget::adaptive_effort::AdaptivePendingDecision;
 use crate::chatwidget::adaptive_effort::CODEXDD_NO_NATIVE_PROGRESS_TURN_LIMIT;
@@ -194,6 +196,21 @@ impl ChatWidget {
             || !bound_worker
         {
             return false;
+        }
+        if state.worker_context.role == AdaptiveWorkerRole::Implementation
+            && state.validation_targeted_retest_required
+            && state.implementation_phase == Some(AdaptiveImplementationPhase::Implementation)
+            && let Some(pin) = state
+                .assignment_preflight
+                .as_ref()
+                .filter(|pin| pin.task_kind == AdaptiveTaskKind::SourceChange)
+            && let Err(blocker) = crate::adaptive_worker::preflight_mechanical_target(
+                Some(pin),
+                self.config.cwd.as_path(),
+            )
+        {
+            self.wait_for_repair_checkpoint(source_turn_id, &blocker);
+            return true;
         }
         let (Some(starting_family), Some(current_family), Some(current_effort)) = (
             state.starting_family,
@@ -409,6 +426,17 @@ impl ChatWidget {
         self.save_adaptive_effort_for_current_thread();
         self.apply_adaptive_route(reduction.decision, reduction.state.current_route);
         true
+    }
+
+    pub(super) fn wait_for_repair_checkpoint(&mut self, source_turn_id: &str, blocker: &str) {
+        self.adaptive_effort.last_processed_terminal_turn_id = Some(source_turn_id.to_string());
+        self.adaptive_effort.pending_attempt = None;
+        self.adaptive_effort.successor_admission = None;
+        self.add_info_message(
+            format!("CodexDD needs a clean, owner-approved repair checkpoint before the targeted retest. {blocker}"),
+            None,
+        );
+        self.save_adaptive_effort_for_current_thread();
     }
 
     pub(super) fn apply_adaptive_terminal_classification(

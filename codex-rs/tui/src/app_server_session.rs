@@ -1579,6 +1579,29 @@ impl AppServerSession {
             .wrap_err("thread/workflowState/update failed")
     }
 
+    pub(crate) async fn turn_start_candidate_authorization(
+        &mut self,
+        thread_id: ThreadId,
+        client_user_message_id: String,
+        input: Vec<UserInput>,
+    ) -> Result<TurnStartResponse> {
+        let request_id = self.next_request_id();
+        // Core admits candidate approval only on a standalone owner turn.
+        // Inherit the thread settings and leave validation of the proposal to Core.
+        self.client
+            .request_typed(ClientRequest::TurnStart {
+                request_id,
+                params: TurnStartParams {
+                    thread_id: thread_id.to_string(),
+                    client_user_message_id: Some(client_user_message_id),
+                    input,
+                    ..Default::default()
+                },
+            })
+            .await
+            .wrap_err("turn/start failed in TUI")
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn turn_start(
         &mut self,

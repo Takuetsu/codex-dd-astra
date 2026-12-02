@@ -373,7 +373,7 @@ divan = "0.1.21"
 dns-lookup = "3.0.1"
 dotenvy = "0.15.7"
 dunce = "1.0.4"
-ed25519-dalek = { version = "2.2.0", features = ["pkcs8"] }
+ed25519-dalek = { version = "3.0.0", features = ["alloc", "pkcs8"] }
 encoding_rs = "0.8.35"
 eventsource-stream = "0.2.3"
 file-id = "0.2.3"
@@ -653,6 +653,7 @@ oauth2 = { path = "../third_party/vendor/oauth2" }
 age = { path = "../third_party/vendor/age" }
 age-core = { path = "../third_party/vendor/age-core" }
 clatter = { path = "../third_party/vendor/clatter" }
+crypto_box = { path = "../third_party/vendor/crypto_box" }
 hickory-net = { path = "../third_party/vendor/hickory-net" }
 i18n-config = { path = "../third_party/vendor/i18n-config" }
 keyring = { path = "../third_party/vendor/keyring" }

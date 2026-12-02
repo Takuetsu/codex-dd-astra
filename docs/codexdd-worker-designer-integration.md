@@ -1,8 +1,8 @@
 # CodexDD Worker/Designer Integration Guide — Current
 
-**Status:** CURRENT for the CodexDD 0.4.1 source line.
+**Status:** CodexDD 0.4.6 source workflow.
 
-The source product identity is **CodexDD 0.4.1**. Installed workstations may remain on an earlier production build until the normal release/install gate completes, so verify the active runtime with `codexdd --version` before making version-specific claims.
+Verify the active runtime with `codexdd --version` before using this workflow. An installed build can differ from the source checkout.
 
 The runtime and its regression tests are authoritative if this prose falls behind.
 
@@ -16,16 +16,19 @@ CodexDD owns adaptive routing inside the bound role/scope. Project governance st
 
 ## Required first assignment
 
-A fresh bound Worker begins with:
+A fresh source-change Implementation Worker begins with this header. Replace the example scope, Windows path, and SHA with the approved task, exact Git worktree root, and full commit SHA. Supply a clean checkout at that commit.
 
 ```toml
 [adaptive_worker]
 role = "implementation"
-authorized_scope = "<exact bounded task scope>"
-
+authorized_scope = "Fix the packet regression and verify the affected validation profile"
+task_kind = "source_change"
+source_root = 'E:\worktrees\project-task'
+source_sha = "1111111111111111111111111111111111111111"
+required_gates = [{ kind = "source_profile", profile = "work_packet" }, { kind = "independent_validation" }]
 ```
 
-Assignment prose follows the required blank line.
+In the submitted message, follow the header with one blank line and the assignment, including acceptance criteria. Use the repository-owned PowerShell profiles for all three stages of this workflow.
 
 Supported roles are `implementation`, `validation`, and `repair`. The first nonblank content must be `[adaptive_worker]`; scope and assignment body must be nonempty; malformed authority headers fail closed. Current runtime also normalizes bracketed-paste framing without weakening this contract.
 
@@ -92,7 +95,7 @@ During protected mechanical validation, the Implementation Worker uses the nativ
 
 The runner resolves conventional repository scripts, executes them through Codex's existing local execution/sandbox path, records full logs outside the source worktree, and emits a compact native receipt. It does not accept arbitrary model-generated shell text.
 
-For Implementation handoff, `ready_for_validation` requires a successful same-turn native `work_packet` receipt for the current candidate. After any admitted repair, the same mechanical-validation turn must first pass `targeted` and then `work_packet`.
+For Implementation handoff, `ready_for_validation` requires a successful same-turn native `work_packet` receipt for the current candidate. A repairable native failure is handed back to Implementation with `implementation_work` and the failed receipt ID from that turn. After an admitted repair, the mechanical-validation turn first passes `targeted` and then `work_packet`.
 
 Repair authorization is also evidence-bound:
 
@@ -103,6 +106,18 @@ Repair authorization is also evidence-bound:
 - changing failed stages does not reset the repair budget.
 
 The existing `/status` surface reports the latest LVO profile/result, native run ID, candidate branch/SHA, failed stage, active failure fingerprint, repair budget, deterministic next validation step, and log path. Model prose is never validation authority.
+
+### Approve a changed candidate
+
+The Worker prepares a clean descendant commit and supplies its full SHA and the previous approved SHA. The owner submits a separate message with the following header and a nonempty instruction after a blank line.
+
+```toml
+[codexdd_candidate]
+previous_sha = "1111111111111111111111111111111111111111"
+candidate_sha = "2222222222222222222222222222222222222222"
+```
+
+After Core verifies the clean descendant, the Worker can validate the new SHA. Approval keeps the original gate requirements and assigns fresh evidence to the new commit. The same approval applies when a bounded repair leaves a new checkpoint.
 
 ## Completion and trusted terminals
 
@@ -119,11 +134,9 @@ The runtime accepts the trusted structured adaptive signal, not prose that merel
 
 ## Independent validation
 
-For eligible nontrivial `ready_for_validation` work, CodexDD can create/bind a fresh independent Validation Worker according to runtime policy. The normal path does not require a Designer to hard-code `/new validation`.
+When the bound candidate reaches `ready_for_validation` with owner-supplied gates, CodexDD can start a fresh Validator for that exact source. An explicit independent gate also triggers review for routine work.
 
-Project governance may still require an independent validator when its gate is stricter than generic CodexDD policy.
-
-Validation should verify the exact candidate, inspect independently, run required proof, remain read-only for code/tests by default, and return `ready_for_owner_qa` or `repair_required`. A validator finding a defect does not become the repair author when independence is required.
+The Validator independently inspects the candidate and calls `run_codexdd_independent_validation` with profile `independent_review`. It supplies that native receipt to `ready_for_owner_qa` or `repair_required`. The owner remains responsible for product acceptance.
 
 ## Budget-aware review
 
@@ -168,6 +181,7 @@ CodexDD 0.4.0+ repositories opt into deterministic local validation with reposit
 
 - `scripts/codexdd-test-targeted.ps1`;
 - `scripts/codexdd-test-workpacket.ps1`;
+- `scripts/codexdd-test-independent.ps1`;
 - `scripts/codexdd-test-release.ps1`.
 
 Routine Implementation mechanical validation should use the native LVO runner rather than reconstructing those commands manually. Protected mechanical validation still permits bounded read-only/diagnostic operations and does not grant a general source-edit bypass.

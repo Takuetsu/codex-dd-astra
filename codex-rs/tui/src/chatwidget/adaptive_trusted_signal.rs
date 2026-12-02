@@ -379,6 +379,12 @@ impl ChatWidget {
                 self.adaptive_effort.pending_signal = Some(AdaptivePendingSignal::Consumed {
                     source_turn_id: source_turn_id.to_string(),
                 });
+                if self.adaptive_effort.validation_targeted_retest_required
+                    && self.adaptive_effort.assignment_preflight.is_some()
+                {
+                    self.wait_for_repair_checkpoint(source_turn_id, &blocker);
+                    return true;
+                }
                 self.adaptive_effort.last_outcome =
                     Some(crate::adaptive_policy::AdaptiveOutcome::Unknown);
                 self.adaptive_effort.last_failure_kind =

@@ -627,19 +627,18 @@ impl ChatWidget {
 
     pub(crate) fn automatic_validation_binding(&self) -> Option<NewWorkerBinding> {
         let state = &self.adaptive_effort;
+        let needs_review = match state.complexity_class? {
+            AdaptiveComplexityClass::Routine => state.gate_ledger.is_some(),
+            AdaptiveComplexityClass::Standard
+            | AdaptiveComplexityClass::Complex
+            | AdaptiveComplexityClass::Architectural => true,
+        };
         if state.workflow_terminal != Some(AdaptiveWorkflowTerminal::ReadyForValidation)
             || !matches!(
                 state.worker_context.role,
                 AdaptiveWorkerRole::Implementation | AdaptiveWorkerRole::Repair
             )
-            || !matches!(
-                state.complexity_class,
-                Some(
-                    AdaptiveComplexityClass::Standard
-                        | AdaptiveComplexityClass::Complex
-                        | AdaptiveComplexityClass::Architectural
-                )
-            )
+            || !needs_review
         {
             return None;
         }

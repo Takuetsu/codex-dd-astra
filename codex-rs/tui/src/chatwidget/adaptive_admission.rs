@@ -363,7 +363,7 @@ fn adaptive_continuation_text(
         }
         crate::chatwidget::adaptive_effort::AdaptivePendingDecision::ResumeImplementation => {
             format!(
-                "[Adaptive continuation] Mechanical validation found a repairable product/test failure. Attempt {attempt} is restored at {model} {effort} using {decision}; repair cycle {validation_repair_cycles_used}/{} is active for failure fingerprint {}. Continue only the bounded source-changing repair needed for that failure. Do not broaden scope. When the repair is complete, report kind=mechanical_validation and end the turn; the next mechanical-validation turn must run targeted first and then work_packet before READY_FOR_VALIDATION can be accepted.",
+                "[Adaptive continuation] Mechanical validation found a repairable product/test failure. Attempt {attempt} is restored at {model} {effort} using {decision}; repair cycle {validation_repair_cycles_used}/{} is active for failure fingerprint {}. Continue only the bounded source-changing repair needed for that failure. Do not broaden scope. When the repair is complete, if source changed, finish at a clean checkpoint and ask the owner to approve the exact descendant before returning to mechanical validation. Once the repaired source is authorized, report kind=mechanical_validation and end the turn. The next mechanical-validation turn must run targeted first and then work_packet before READY_FOR_VALIDATION can be accepted.",
                 crate::chatwidget::adaptive_effort::CODEXDD_VALIDATION_REPAIR_LIMIT,
                 validation_repair_fingerprint.unwrap_or("unknown"),
             )

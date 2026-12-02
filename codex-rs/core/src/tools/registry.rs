@@ -52,7 +52,7 @@ use serde_json::Value;
 pub(crate) type ToolTelemetryTags = Vec<(&'static str, String)>;
 
 const ADAPTIVE_RECONNAISSANCE_REJECTION: &str = "CodexDD complexity reconnaissance is read-only. This tool or command was blocked before execution. Use read/search commands such as rg, Get-Content, git status, or git diff, then report the complexity classification before editing.";
-const ADAPTIVE_MECHANICAL_VALIDATION_REJECTION: &str = "CodexDD mechanical validation does not authorize source edits. This tool or command was blocked before execution. Run bounded tests/checks/builds or read-only inspection. If source changes are required, report kind=implementation_work and end the turn before editing.";
+const ADAPTIVE_MECHANICAL_VALIDATION_REJECTION: &str = "CodexDD mechanical validation does not authorize source edits. This tool or command was blocked before execution. Run bounded tests/checks/builds or read-only inspection. A repairable native validation failure can be reported with kind=implementation_work and its same-turn evidence ref. End the turn before performing any repair.";
 const ADAPTIVE_VALIDATION_TERMINALIZATION_REJECTION: &str = "CodexDD ValidationTerminalization authorizes only report_adaptive_signal. Reuse the existing native evidence refs and report exactly one trusted terminal: ready_for_owner_qa for green evidence or repair_required for failing evidence.";
 
 fn adaptive_reconnaissance_rejection(invocation: &ToolInvocation) -> Option<String> {
