@@ -4,12 +4,15 @@ use crate::adaptive_complexity::AdaptiveImplementationPhase;
 use crate::app_server_session::TurnPermissionsOverride;
 use crate::chatwidget::UserMessage;
 use app_test_support::MockResponsesConfig;
-use app_test_support::create_mock_responses_server_repeating_assistant;
+use app_test_support::create_mock_responses_server_sequence_unchecked;
 use codex_app_server_client::AppServerEvent;
 use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::CodexErrorInfo;
+use codex_app_server_protocol::DynamicToolCallStatus;
 use codex_app_server_protocol::ErrorNotification;
 use codex_app_server_protocol::ThreadGoalStatus;
+use codex_app_server_protocol::ThreadItem;
+use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
 use codex_protocol::models::ManagedFileSystemPermissions;
 use codex_protocol::permissions::FileSystemAccessMode;
@@ -17,6 +20,7 @@ use codex_protocol::permissions::FileSystemPath;
 use codex_protocol::permissions::FileSystemSandboxEntry;
 use codex_protocol::permissions::FileSystemSpecialPath;
 use codex_protocol::permissions::NetworkSandboxPolicy;
+use core_test_support::responses;
 use pretty_assertions::assert_eq;
 use std::time::Duration;
 
@@ -225,12 +229,54 @@ async fn codexdd_candidate_approval_updates_live_tui_source_pin() -> Result<()> 
     git(&["init", "-q"])?;
     git(&["config", "user.name", "CodexDD candidate test"])?;
     git(&["config", "user.email", "codexdd@example.invalid"])?;
+    if cfg!(windows) {
+        std::fs::create_dir(root.join("scripts"))?;
+        std::fs::write(
+            root.join("scripts/codexdd-test-workpacket.ps1"),
+            r#"[Console]::Out.WriteLine('CODEXDD_VALIDATION_JSON {"contract_version":1,"event":"profile_begin","profile":"work-packet","stage_count":1}')
+[Console]::Out.WriteLine('CODEXDD_VALIDATION_JSON {"contract_version":1,"event":"stage_begin","profile":"work-packet","stage":"candidate-handoff","ordinal":1,"stage_count":1}')
+[Console]::Out.WriteLine('CODEXDD_VALIDATION_JSON {"contract_version":1,"event":"stage_end","profile":"work-packet","stage":"candidate-handoff","ordinal":1,"stage_count":1,"status":"pass","native_exit_code":0}')
+[Console]::Out.WriteLine('CODEXDD_VALIDATION_JSON {"contract_version":1,"event":"profile_end","profile":"work-packet","status":"pass","exit_code":0,"completed_stages":1}')
+exit 0
+"#,
+        )?;
+        git(&["add", "scripts/codexdd-test-workpacket.ps1"])?;
+    }
     git(&["commit", "--allow-empty", "--no-gpg-sign", "-qm", "base"])?;
     let base_sha = git(&["rev-parse", "HEAD"])?;
 
-    let backend = create_mock_responses_server_repeating_assistant("complete").await;
+    const VALIDATION_CALL: &str = "candidate-handoff-native-validation";
+    let acknowledgement = |id| {
+        responses::sse(vec![
+            responses::ev_response_created(id),
+            responses::ev_assistant_message(id, "Complete."),
+            responses::ev_completed(id),
+        ])
+    };
+    let backend = create_mock_responses_server_sequence_unchecked(vec![
+        acknowledgement("worker-assignment"),
+        acknowledgement("candidate-approval"),
+        responses::sse(vec![
+            responses::ev_response_created("native-validation"),
+            responses::ev_function_call(
+                VALIDATION_CALL,
+                "run_codexdd_validation",
+                r#"{"profile":"work_packet"}"#,
+            ),
+            responses::ev_completed("native-validation"),
+        ]),
+        acknowledgement("validation-complete"),
+    ])
+    .await;
     let home = tempfile::tempdir()?;
-    MockResponsesConfig::new(&backend.uri()).write(home.path())?;
+    let mock_config = MockResponsesConfig::new(&backend.uri());
+    let mock_config = if cfg!(windows) {
+        // The isolated native fixture writes its validation logs outside the worktree.
+        mock_config.with_sandbox_mode("danger-full-access")
+    } else {
+        mock_config
+    };
+    mock_config.write(home.path())?;
     let config = ConfigBuilder::default()
         .codex_home(home.path().to_path_buf())
         .harness_overrides(ConfigOverrides {
@@ -314,21 +360,24 @@ async fn codexdd_candidate_approval_updates_live_tui_source_pin() -> Result<()> 
     git(&["add", "candidate.txt"])?;
     git(&["commit", "--no-gpg-sign", "-qm", "candidate"])?;
     let candidate_sha = git(&["rev-parse", "HEAD"])?;
-    let approval = AppCommand::user_turn(
-        uuid::Uuid::new_v4().to_string(),
-        text_input(format!(
-            "[codexdd_candidate]\nprevious_sha = \"{base_sha}\"\ncandidate_sha = \"{candidate_sha}\"\n\nApprove this exact candidate."
-        )),
-        root.to_path_buf(),
-        AskForApproval::Never,
-        None,
-        model,
-        None,
-        None,
-        None,
-        None,
-        None,
-    );
+    let owner_turn = |text| {
+        AppCommand::user_turn(
+            uuid::Uuid::new_v4().to_string(),
+            text_input(text),
+            root.to_path_buf(),
+            AskForApproval::Never,
+            None,
+            model.clone(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    let approval = owner_turn(format!(
+        "[codexdd_candidate]\nprevious_sha = \"{base_sha}\"\ncandidate_sha = \"{candidate_sha}\"\n\nApprove this exact candidate."
+    ));
     let dirty_path = root.join("untracked.txt");
     std::fs::write(&dirty_path, "must be preserved")?;
     let rejection = app
@@ -345,6 +394,16 @@ async fn codexdd_candidate_approval_updates_live_tui_source_pin() -> Result<()> 
     );
     time::timeout(Duration::from_secs(45), async {
         while let Some(event) = server.next_event().await {
+            let approval_completed = if let AppServerEvent::ServerNotification(notification) =
+                &event
+                && let ServerNotification::TurnCompleted(done) = notification.as_ref()
+                && done.thread_id == thread_id.to_string()
+            {
+                assert_eq!(done.turn.status, TurnStatus::Completed, "{done:?}");
+                true
+            } else {
+                false
+            };
             app.handle_app_server_event(&server, event).await;
             while let Some(event) = app
                 .active_thread_rx
@@ -353,19 +412,65 @@ async fn codexdd_candidate_approval_updates_live_tui_source_pin() -> Result<()> 
             {
                 app.handle_thread_event_now(event);
             }
-            if app
-                .chat_widget
-                .adaptive_effort_for_test()
-                .assignment_preflight
-                .as_ref()
-                .is_some_and(|pin| pin.source_sha == candidate_sha)
-            {
+            if approval_completed {
+                let source_pin = app
+                    .chat_widget
+                    .adaptive_effort_for_test()
+                    .assignment_preflight
+                    .as_ref()
+                    .map(|pin| pin.source_sha.as_str());
+                assert_eq!(source_pin, Some(candidate_sha.as_str()));
                 return;
             }
         }
-        panic!("app-server closed before the TUI received the approved source pin");
+        panic!("app-server closed before the candidate approval turn completed");
     })
     .await?;
+
+    if cfg!(windows) {
+        assert!(
+            app.chat_widget
+                .adaptive_implementation_mechanical_validation_active()
+        );
+        let validation =
+            owner_turn("Run the native work_packet profile for this candidate.".to_string());
+        assert!(
+            app.try_submit_active_thread_op_via_app_server(&mut server, thread_id, &validation)
+                .await?
+        );
+        time::timeout(Duration::from_secs(90), async {
+            while let Some(event) = server.next_event().await {
+                let AppServerEvent::ServerNotification(notification) = event else {
+                    continue;
+                };
+                if let ServerNotification::ItemCompleted(receipt) = notification.as_ref()
+                    && receipt.thread_id == thread_id.to_string()
+                    && let ThreadItem::DynamicToolCall {
+                        id,
+                        arguments,
+                        status,
+                        success,
+                        ..
+                    } = &receipt.item
+                    && id == VALIDATION_CALL
+                {
+                    assert_eq!(*status, DynamicToolCallStatus::Completed, "{arguments}");
+                    assert_eq!(*success, Some(true), "{arguments}");
+                    assert_eq!(arguments["head_sha"], candidate_sha);
+                    assert_eq!(arguments["profile"], "work_packet");
+                    assert_eq!(arguments["result"], "pass");
+                    return;
+                }
+                if let ServerNotification::TurnCompleted(done) = notification.as_ref()
+                    && done.thread_id == thread_id.to_string()
+                {
+                    panic!("native validation turn finished without its Core receipt: {done:?}");
+                }
+            }
+            panic!("app-server closed before the native validation receipt");
+        })
+        .await?;
+    }
     server.shutdown().await?;
     Ok(())
 }
