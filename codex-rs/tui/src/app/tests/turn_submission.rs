@@ -223,8 +223,7 @@ async fn codexdd_candidate_approval_updates_live_tui_source_pin() -> Result<()> 
 
 #[cfg(windows)]
 #[tokio::test]
-async fn codexdd_candidate_approval_adaptive_trusted_signal_hands_repair_to_validator() -> Result<()>
-{
+async fn codexdd_candidate_approval_hands_repair_to_validator() -> Result<()> {
     Box::pin(run_candidate_approval_fixture(true)).await
 }
 

@@ -58,3 +58,72 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
         run: python3 .github/scripts/check_ci_results.py
+
+  soak-package:
+    name: CodexDD Windows soak package
+    needs: required
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.repository == 'Takuetsu/codex-dd-astra' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'dd/codexdd-v0.4.6-candidate-approval' &&
+      github.base_ref == 'dd/codexdd-v0.4.6-rc3-ci-repair'
+    runs-on: windows-latest
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Bind the package to the tested source
+        id: source
+        shell: bash
+        env:
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "${CANDIDATE_SHA}^{tree}")"
+          git switch --detach "$CANDIDATE_SHA"
+          test -z "$(git status --porcelain)"
+          version="$(tr -d '\r\n' < codex-rs/codexdd-version.txt)"
+          short_sha="${CANDIDATE_SHA:0:12}"
+          echo "version=${version}+g${short_sha}" >> "$GITHUB_OUTPUT"
+          echo "short-sha=${short_sha}" >> "$GITHUB_OUTPUT"
+
+      - uses: ./.github/actions/build-codex-packages
+        with:
+          target: x86_64-pc-windows-msvc
+          package-version: ${{ steps.source.outputs.version }}
+          build-mode: release
+
+      - name: Verify and record the portable CLI package
+        shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ steps.source.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = Join-Path $env:RUNNER_TEMP 'codex-package-x86_64-pc-windows-msvc'
+          $exe = Join-Path $package 'bin\codex.exe'
+          $version = & $exe --version
+          if ($LASTEXITCODE -ne 0 -or "$version".Trim() -ne "codexdd $env:EXPECTED_VERSION") {
+            throw "Soak package version mismatch: $version"
+          }
+          if (git status --porcelain --untracked-files=no) { throw 'Build changed tracked source' }
+          (git rev-parse HEAD).Trim() | Set-Content (Join-Path $package 'SOURCE_SHA') -Encoding ascii
+          $checksums = Get-ChildItem -LiteralPath $package -Recurse -File | Sort-Object FullName | ForEach-Object {
+            $relative = [IO.Path]::GetRelativePath($package, $_.FullName).Replace('\', '/')
+            '{0}  {1}' -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $relative
+          }
+          $checksums | Set-Content (Join-Path $package 'SHA256SUMS') -Encoding ascii
+
+      - uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: codexdd-soak-windows-x64-${{ steps.source.outputs.short-sha }}
+          path: ${{ runner.temp }}/codex-package-x86_64-pc-windows-msvc
+          if-no-files-found: error
+          retention-days: 21
