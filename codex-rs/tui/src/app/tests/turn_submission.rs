@@ -1,8 +1,14 @@
 use super::*;
+use crate::adaptive_budget::AdaptiveBudgetMode;
 use crate::adaptive_complexity::AdaptiveComplexityClass;
 use crate::adaptive_complexity::AdaptiveImplementationPhase;
+use crate::adaptive_policy::AdaptiveEffort;
+use crate::adaptive_policy::AdaptiveFamily;
+use crate::adaptive_worker::AdaptiveWorkflowTerminal;
 use crate::app_server_session::TurnPermissionsOverride;
 use crate::chatwidget::UserMessage;
+use crate::chatwidget::adaptive_effort::AdaptivePendingDecision;
+use crate::chatwidget::adaptive_effort::AdaptiveSuccessorAdmission;
 use app_test_support::MockResponsesConfig;
 use app_test_support::create_mock_responses_server_sequence_unchecked;
 use codex_app_server_client::AppServerEvent;
@@ -210,6 +216,16 @@ async fn turn_start_failure_is_shown_without_exiting() -> Result<()> {
 
 #[tokio::test]
 async fn codexdd_candidate_approval_updates_live_tui_source_pin() -> Result<()> {
+    Box::pin(run_candidate_approval_fixture(false)).await
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn codexdd_candidate_approval_repairs_one_native_failure_and_retests() -> Result<()> {
+    Box::pin(run_candidate_approval_fixture(true)).await
+}
+
+async fn run_candidate_approval_fixture(verify_repair: bool) -> Result<()> {
     let checkout = tempfile::tempdir()?;
     let root = checkout.path();
     let git = |args: &[&str]| -> Result<String> {
@@ -231,21 +247,20 @@ async fn codexdd_candidate_approval_updates_live_tui_source_pin() -> Result<()> 
     git(&["config", "user.email", "codexdd@example.invalid"])?;
     if cfg!(windows) {
         std::fs::create_dir(root.join("scripts"))?;
-        std::fs::write(
-            root.join("scripts/codexdd-test-workpacket.ps1"),
-            r#"[Console]::Out.WriteLine('CODEXDD_VALIDATION_JSON {"contract_version":1,"event":"profile_begin","profile":"work-packet","stage_count":1}')
-[Console]::Out.WriteLine('CODEXDD_VALIDATION_JSON {"contract_version":1,"event":"stage_begin","profile":"work-packet","stage":"candidate-handoff","ordinal":1,"stage_count":1}')
-[Console]::Out.WriteLine('CODEXDD_VALIDATION_JSON {"contract_version":1,"event":"stage_end","profile":"work-packet","stage":"candidate-handoff","ordinal":1,"stage_count":1,"status":"pass","native_exit_code":0}')
-[Console]::Out.WriteLine('CODEXDD_VALIDATION_JSON {"contract_version":1,"event":"profile_end","profile":"work-packet","status":"pass","exit_code":0,"completed_stages":1}')
-exit 0
-"#,
-        )?;
-        git(&["add", "scripts/codexdd-test-workpacket.ps1"])?;
+        for (file, profile) in [
+            ("codexdd-test-workpacket.ps1", "work-packet"),
+            ("codexdd-test-targeted.ps1", "targeted"),
+        ] {
+            std::fs::write(
+                root.join("scripts").join(file),
+                candidate_validation_script(profile, verify_repair),
+            )?;
+        }
+        git(&["add", "scripts"])?;
     }
     git(&["commit", "--allow-empty", "--no-gpg-sign", "-qm", "base"])?;
     let base_sha = git(&["rev-parse", "HEAD"])?;
 
-    const VALIDATION_CALL: &str = "candidate-handoff-native-validation";
     let acknowledgement = |id| {
         responses::sse(vec![
             responses::ev_response_created(id),
@@ -253,26 +268,54 @@ exit 0
             responses::ev_completed(id),
         ])
     };
-    let backend = create_mock_responses_server_sequence_unchecked(vec![
+    let mut sequence = vec![
         acknowledgement("worker-assignment"),
         acknowledgement("candidate-approval"),
-        responses::sse(vec![
-            responses::ev_response_created("native-validation"),
-            responses::ev_function_call(
-                VALIDATION_CALL,
-                "run_codexdd_validation",
-                r#"{"profile":"work_packet"}"#,
-            ),
-            responses::ev_completed("native-validation"),
-        ]),
-        acknowledgement("validation-complete"),
-    ])
-    .await;
+        candidate_fixture_tool(
+            "initial-work-packet",
+            "run_codexdd_validation",
+            r#"{"profile":"work_packet"}"#,
+        ),
+    ];
+    if verify_repair {
+        sequence.push(candidate_fixture_tool(
+            "repair-handoff",
+            "report_adaptive_signal",
+            r#"{"kind":"implementation_work","evidence_refs":["initial-work-packet"]}"#,
+        ));
+    }
+    sequence.push(acknowledgement("validation-complete"));
+    if verify_repair {
+        sequence.extend([
+            responses::sse(vec![
+                responses::ev_response_created("repair-edit"),
+                responses::ev_apply_patch_custom_tool_call(
+                    "repair-edit",
+                    "*** Begin Patch\n*** Update File: candidate.txt\n@@\n-candidate content\n+repaired content\n*** End Patch\n",
+                ),
+                responses::ev_completed("repair-edit"),
+            ]),
+            candidate_fixture_tool("premature-mechanical-validation", "report_adaptive_signal", r#"{"kind":"mechanical_validation"}"#),
+            acknowledgement("repair-complete"),
+            candidate_fixture_tool("repair-complete-signal", "report_adaptive_signal", r#"{"kind":"mechanical_validation"}"#),
+            acknowledgement("mechanical-handoff-complete"),
+            candidate_fixture_tool("targeted-retest", "run_codexdd_validation", r#"{"profile":"targeted"}"#),
+            candidate_fixture_tool("repaired-work-packet", "run_codexdd_validation", r#"{"profile":"work_packet"}"#),
+            candidate_fixture_tool("ready-for-validation", "report_adaptive_signal", r#"{"kind":"ready_for_validation","evidence_refs":["targeted-retest","repaired-work-packet"]}"#),
+            acknowledgement("retest-complete"),
+        ]);
+    }
+    let backend = create_mock_responses_server_sequence_unchecked(sequence).await;
     let home = tempfile::tempdir()?;
     let mock_config = MockResponsesConfig::new(&backend.uri());
     let mock_config = if cfg!(windows) {
         // The isolated native fixture writes its validation logs outside the worktree.
         mock_config.with_sandbox_mode("danger-full-access")
+    } else {
+        mock_config
+    };
+    let mock_config = if verify_repair {
+        mock_config.with_model(AdaptiveFamily::Luna.model())
     } else {
         mock_config
     };
@@ -340,7 +383,7 @@ exit 0
     state.complexity_class = Some(AdaptiveComplexityClass::Standard);
     state.implementation_phase = Some(AdaptiveImplementationPhase::MechanicalValidation);
 
-    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     app.local_settings = crate::local_settings::LocalSettings::from(&config);
     app.config = config;
     let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -356,7 +399,7 @@ exit 0
             .adaptive_implementation_mechanical_validation_active()
     );
 
-    std::fs::write(root.join("candidate.txt"), "candidate content")?;
+    std::fs::write(root.join("candidate.txt"), "candidate content\n")?;
     git(&["add", "candidate.txt"])?;
     git(&["commit", "--no-gpg-sign", "-qm", "candidate"])?;
     let candidate_sha = git(&["rev-parse", "HEAD"])?;
@@ -368,7 +411,7 @@ exit 0
             AskForApproval::Never,
             None,
             model.clone(),
-            None,
+            verify_repair.then_some(ReasoningEffortConfig::Low),
             None,
             None,
             None,
@@ -392,42 +435,21 @@ exit 0
         app.try_submit_active_thread_op_via_app_server(&mut server, thread_id, &approval)
             .await?
     );
-    time::timeout(Duration::from_secs(45), async {
-        while let Some(event) = server.next_event().await {
-            let approval_completed = if let AppServerEvent::ServerNotification(notification) =
-                &event
-                && let ServerNotification::TurnCompleted(done) = notification.as_ref()
-                && done.thread_id == thread_id.to_string()
-            {
-                assert_eq!(done.turn.status, TurnStatus::Completed, "{done:?}");
-                true
-            } else {
-                false
-            };
-            app.handle_app_server_event(&server, event).await;
-            while let Some(event) = app
-                .active_thread_rx
-                .as_mut()
-                .and_then(|rx| rx.try_recv().ok())
-            {
-                app.handle_thread_event_now(event);
-            }
-            if approval_completed {
-                let source_pin = app
-                    .chat_widget
-                    .adaptive_effort_for_test()
-                    .assignment_preflight
-                    .as_ref()
-                    .map(|pin| pin.source_sha.as_str());
-                assert_eq!(source_pin, Some(candidate_sha.as_str()));
-                return;
-            }
-        }
-        panic!("app-server closed before the candidate approval turn completed");
-    })
-    .await?;
+    drive_candidate_fixture_turn(&mut app, &mut server, thread_id).await?;
+    assert_candidate_fixture_source(&app, &candidate_sha);
 
     if cfg!(windows) {
+        if verify_repair {
+            let state = app.chat_widget.adaptive_effort_for_test_mut();
+            state.starting_family = Some(AdaptiveFamily::Luna);
+            state.current_family = Some(AdaptiveFamily::Luna);
+            state.current_effort = Some(AdaptiveEffort::Low);
+            state.budget_mode = AdaptiveBudgetMode::Conserve;
+            state.attempt_number = 1;
+            state.complexity_class = Some(AdaptiveComplexityClass::Routine);
+            app.chat_widget
+                .set_reasoning_effort(Some(ReasoningEffortConfig::Low));
+        }
         assert!(
             app.chat_widget
                 .adaptive_implementation_mechanical_validation_active()
@@ -438,41 +460,245 @@ exit 0
             app.try_submit_active_thread_op_via_app_server(&mut server, thread_id, &validation)
                 .await?
         );
-        time::timeout(Duration::from_secs(90), async {
-            while let Some(event) = server.next_event().await {
-                let AppServerEvent::ServerNotification(notification) = event else {
-                    continue;
-                };
-                if let ServerNotification::ItemCompleted(receipt) = notification.as_ref()
-                    && receipt.thread_id == thread_id.to_string()
-                    && let ThreadItem::DynamicToolCall {
-                        id,
-                        arguments,
-                        status,
-                        success,
-                        ..
-                    } = &receipt.item
-                    && id == VALIDATION_CALL
-                {
-                    assert_eq!(*status, DynamicToolCallStatus::Completed, "{arguments}");
-                    assert_eq!(*success, Some(true), "{arguments}");
-                    assert_eq!(arguments["head_sha"], candidate_sha);
-                    assert_eq!(arguments["profile"], "work_packet");
-                    assert_eq!(arguments["result"], "pass");
-                    return;
-                }
-                if let ServerNotification::TurnCompleted(done) = notification.as_ref()
-                    && done.thread_id == thread_id.to_string()
-                {
-                    panic!("native validation turn finished without its Core receipt: {done:?}");
-                }
-            }
-            panic!("app-server closed before the native validation receipt");
-        })
-        .await?;
+        let items = drive_candidate_fixture_turn(&mut app, &mut server, thread_id).await?;
+        check_candidate_fixture_receipt(
+            &items,
+            "initial-work-packet",
+            "work_packet",
+            &candidate_sha,
+            !verify_repair,
+        );
+    }
+
+    if verify_repair {
+        let state = app.chat_widget.adaptive_effort_for_test();
+        assert_eq!(state.validation_repair_cycles_used, 1);
+        assert_eq!(
+            state.validation_repair_fingerprint.as_deref(),
+            Some("v1:work_packet:candidate-handoff")
+        );
+        assert!(state.validation_targeted_retest_required);
+        assert_eq!(
+            state.implementation_phase,
+            Some(AdaptiveImplementationPhase::Implementation)
+        );
+
+        let repair = next_candidate_fixture_successor(
+            &mut app,
+            &mut events,
+            AdaptivePendingDecision::ResumeImplementation,
+        );
+        assert!(
+            app.try_submit_active_thread_op_via_app_server(&mut server, thread_id, &repair)
+                .await?
+        );
+        drive_candidate_fixture_turn(&mut app, &mut server, thread_id).await?;
+        assert_eq!(
+            std::fs::read_to_string(root.join("candidate.txt"))?.trim(),
+            "repaired content"
+        );
+        assert_eq!(git(&["status", "--porcelain"])?, "M candidate.txt");
+        let state = app.chat_widget.adaptive_effort_for_test();
+        assert!(state.pending_attempt.is_none());
+        assert_eq!(state.workflow_terminal, None);
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .all(|event| !matches!(event, AppEvent::CodexOp(AppCommand::UserTurn { .. })))
+        );
+        assert_candidate_fixture_source(&app, &candidate_sha);
+
+        git(&["add", "candidate.txt"])?;
+        git(&["commit", "--no-gpg-sign", "-qm", "repair candidate"])?;
+        let repaired_sha = git(&["rev-parse", "HEAD"])?;
+        let approve_repair = owner_turn(format!(
+            "[codexdd_candidate]\nprevious_sha = \"{candidate_sha}\"\ncandidate_sha = \"{repaired_sha}\"\n\nApprove this exact repaired candidate. Report mechanical_validation and end the turn."
+        ));
+        assert!(
+            app.try_submit_active_thread_op_via_app_server(&mut server, thread_id, &approve_repair)
+                .await?
+        );
+        drive_candidate_fixture_turn(&mut app, &mut server, thread_id).await?;
+        assert_candidate_fixture_source(&app, &repaired_sha);
+        assert_eq!(
+            app.chat_widget
+                .adaptive_effort_for_test()
+                .validation_repair_cycles_used,
+            1
+        );
+        assert!(
+            app.chat_widget
+                .adaptive_implementation_mechanical_validation_active()
+        );
+
+        let retest = next_candidate_fixture_successor(
+            &mut app,
+            &mut events,
+            AdaptivePendingDecision::EnterMechanicalValidation,
+        );
+        assert!(
+            app.try_submit_active_thread_op_via_app_server(&mut server, thread_id, &retest)
+                .await?
+        );
+        let items = drive_candidate_fixture_turn(&mut app, &mut server, thread_id).await?;
+        let targeted = check_candidate_fixture_receipt(
+            &items,
+            "targeted-retest",
+            "targeted",
+            &repaired_sha,
+            true,
+        );
+        let work_packet = check_candidate_fixture_receipt(
+            &items,
+            "repaired-work-packet",
+            "work_packet",
+            &repaired_sha,
+            true,
+        );
+        assert!(
+            targeted < work_packet,
+            "targeted must run before work_packet"
+        );
+        let state = app.chat_widget.adaptive_effort_for_test();
+        assert_eq!(
+            state.workflow_terminal,
+            Some(AdaptiveWorkflowTerminal::ReadyForValidation)
+        );
+        assert!(!state.validation_targeted_retest_required);
+        assert!(state.pending_attempt.is_none());
     }
     server.shutdown().await?;
     Ok(())
+}
+
+fn candidate_fixture_tool(id: &str, tool: &str, arguments: &str) -> String {
+    responses::sse(vec![
+        responses::ev_response_created(id),
+        responses::ev_function_call(id, tool, arguments),
+        responses::ev_completed(id),
+    ])
+}
+
+fn candidate_validation_script(profile: &str, verify_repair: bool) -> String {
+    let failure = if verify_repair {
+        format!(
+            r#"if ((Get-Content -Raw -LiteralPath 'candidate.txt').Trim() -ne 'repaired content') {{
+[Console]::Out.WriteLine('CODEXDD_VALIDATION_JSON {{"contract_version":1,"event":"stage_end","profile":"{profile}","stage":"candidate-handoff","ordinal":1,"stage_count":1,"status":"fail","native_exit_code":1}}')
+[Console]::Out.WriteLine('CODEXDD_VALIDATION_JSON {{"contract_version":1,"event":"profile_end","profile":"{profile}","status":"fail","exit_code":1,"completed_stages":0,"failed_stage":"candidate-handoff"}}')
+exit 1
+}}"#
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"[Console]::Out.WriteLine('CODEXDD_VALIDATION_JSON {{"contract_version":1,"event":"profile_begin","profile":"{profile}","stage_count":1}}')
+[Console]::Out.WriteLine('CODEXDD_VALIDATION_JSON {{"contract_version":1,"event":"stage_begin","profile":"{profile}","stage":"candidate-handoff","ordinal":1,"stage_count":1}}')
+{failure}
+[Console]::Out.WriteLine('CODEXDD_VALIDATION_JSON {{"contract_version":1,"event":"stage_end","profile":"{profile}","stage":"candidate-handoff","ordinal":1,"stage_count":1,"status":"pass","native_exit_code":0}}')
+[Console]::Out.WriteLine('CODEXDD_VALIDATION_JSON {{"contract_version":1,"event":"profile_end","profile":"{profile}","status":"pass","exit_code":0,"completed_stages":1}}')
+exit 0
+"#
+    )
+}
+
+async fn drive_candidate_fixture_turn(
+    app: &mut App,
+    server: &mut AppServerSession,
+    thread_id: ThreadId,
+) -> Result<Vec<ThreadItem>> {
+    let thread_id = thread_id.to_string();
+    Ok(time::timeout(Duration::from_secs(90), async {
+        let mut items = Vec::new();
+        while let Some(event) = server.next_event().await {
+            let mut completed = false;
+            if let AppServerEvent::ServerNotification(notification) = &event {
+                match notification.as_ref() {
+                    ServerNotification::ItemCompleted(item) if item.thread_id == thread_id => {
+                        items.push(item.item.clone());
+                    }
+                    ServerNotification::TurnCompleted(done) if done.thread_id == thread_id => {
+                        assert_eq!(done.turn.status, TurnStatus::Completed, "{done:?}");
+                        completed = true;
+                    }
+                    _ => {}
+                }
+            }
+            app.handle_app_server_event(server, event).await;
+            while let Some(event) = app
+                .active_thread_rx
+                .as_mut()
+                .and_then(|rx| rx.try_recv().ok())
+            {
+                app.handle_thread_event_now(event);
+            }
+            if completed {
+                return items;
+            }
+        }
+        panic!("app-server closed before the fixture turn completed");
+    })
+    .await?)
+}
+
+fn check_candidate_fixture_receipt(
+    items: &[ThreadItem],
+    call_id: &str,
+    profile: &str,
+    sha: &str,
+    passed: bool,
+) -> usize {
+    let (index, receipt) = items
+        .iter()
+        .enumerate()
+        .find(|(_, item)| matches!(item, ThreadItem::DynamicToolCall { id, .. } if id == call_id))
+        .unwrap_or_else(|| panic!("missing {profile} Core receipt {call_id}: {items:?}"));
+    let ThreadItem::DynamicToolCall {
+        arguments,
+        status,
+        success,
+        ..
+    } = receipt
+    else {
+        unreachable!("the receipt was selected as a dynamic tool call");
+    };
+    assert_eq!(*status, DynamicToolCallStatus::Completed, "{arguments}");
+    assert_eq!(*success, Some(passed), "{arguments}");
+    assert_eq!(arguments["head_sha"], sha);
+    assert_eq!(arguments["profile"], profile);
+    assert_eq!(arguments["result"], if passed { "pass" } else { "fail" });
+    index
+}
+
+fn assert_candidate_fixture_source(app: &App, sha: &str) {
+    let pin = app
+        .chat_widget
+        .adaptive_effort_for_test()
+        .assignment_preflight
+        .as_ref();
+    assert_eq!(pin.map(|pin| pin.source_sha.as_str()), Some(sha));
+}
+
+fn next_candidate_fixture_successor(
+    app: &mut App,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    decision: AdaptivePendingDecision,
+) -> AppCommand {
+    app.chat_widget.maybe_submit_adaptive_successor();
+    let state = app.chat_widget.adaptive_effort_for_test();
+    assert!(matches!(&state.successor_admission,
+        Some(AdaptiveSuccessorAdmission::Consumed(permit)) if permit.decision == decision));
+    let mut turns = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| match event {
+        AppEvent::CodexOp(op @ AppCommand::UserTurn { .. }) => Some(op),
+        _ => None,
+    });
+    let successor = turns
+        .next()
+        .expect("missing controller-authorized successor");
+    assert!(
+        turns.next().is_none(),
+        "more than one continuation was submitted"
+    );
+    successor
 }
 
 #[tokio::test]

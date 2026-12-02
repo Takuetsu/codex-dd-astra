@@ -127,15 +127,17 @@ async fn capability_emits_trimmed_escalation_report() {
 }
 
 #[tokio::test]
-async fn implementation_lifecycle_signals_emit_without_smuggled_authority() {
-    for (kind, expected) in [
+async fn implementation_lifecycle_signals_preserve_failed_validation_reference() {
+    for (arguments, expected, expected_refs) in [
         (
-            "mechanical_validation",
+            json!({ "kind": "mechanical_validation" }),
             AdaptiveRuntimeSignalKind::MechanicalValidation,
+            Vec::<String>::new(),
         ),
         (
-            "implementation_work",
+            json!({ "kind": "implementation_work", "evidence_refs": ["failed-work-packet", "failed-work-packet"] }),
             AdaptiveRuntimeSignalKind::ImplementationWork,
+            vec!["failed-work-packet".to_string()],
         ),
     ] {
         let (session, turn, events) = make_session_and_context_with_rx().await;
@@ -147,11 +149,11 @@ async fn implementation_lifecycle_signals_emit_without_smuggled_authority() {
                 turn,
                 cancellation_token: tokio_util::sync::CancellationToken::new(),
                 tracker: Arc::new(Mutex::new(TurnDiffTracker::default())),
-                call_id: format!("lifecycle-{kind}"),
+                call_id: "lifecycle-signal".to_string(),
                 tool_name: ToolName::plain(TOOL_NAME),
                 source: ToolCallSource::Direct,
                 payload: ToolPayload::Function {
-                    arguments: json!({ "kind": kind }).to_string(),
+                    arguments: arguments.to_string(),
                 },
             })
             .await
@@ -163,36 +165,40 @@ async fn implementation_lifecycle_signals_emit_without_smuggled_authority() {
             panic!("expected adaptive runtime signal");
         };
         assert_eq!(signal.signal_kind, expected);
-        assert!(signal.evidence_refs.is_empty());
+        assert_eq!(signal.evidence_refs, expected_refs);
         assert_eq!(signal.diagnostic_note, None);
     }
 }
 
 #[tokio::test]
-async fn implementation_lifecycle_signals_reject_extra_fields() {
-    for kind in ["mechanical_validation", "implementation_work"] {
-        for arguments in [
-            json!({ "kind": kind, "evidence_refs": ["not-authority"] }),
-            json!({ "kind": kind, "diagnostic_note": "not-authority" }),
-        ] {
-            let (session, turn, _events) = make_session_and_context_with_rx().await;
-            let result = AdaptiveSignalHandler
-                .handle(ToolInvocation {
-                    session,
-                    step_context: StepContext::for_test(Arc::clone(&turn)),
-                    turn,
-                    cancellation_token: tokio_util::sync::CancellationToken::new(),
-                    tracker: Arc::new(Mutex::new(TurnDiffTracker::default())),
-                    call_id: format!("invalid-{kind}"),
-                    tool_name: ToolName::plain(TOOL_NAME),
-                    source: ToolCallSource::Direct,
-                    payload: ToolPayload::Function {
-                        arguments: arguments.to_string(),
-                    },
-                })
-                .await;
-            assert!(result.is_err(), "{kind} should reject extra fields");
-        }
+async fn implementation_lifecycle_signals_reject_missing_or_extraneous_fields() {
+    for arguments in [
+        json!({ "kind": "mechanical_validation", "evidence_refs": ["unexpected"] }),
+        json!({ "kind": "mechanical_validation", "diagnostic_note": "unexpected" }),
+        json!({ "kind": "implementation_work" }),
+        json!({ "kind": "implementation_work", "evidence_refs": ["  "] }),
+        json!({ "kind": "implementation_work", "evidence_refs": ["failed-work-packet"], "diagnostic_note": "unexpected" }),
+    ] {
+        let (session, turn, _events) = make_session_and_context_with_rx().await;
+        let result = AdaptiveSignalHandler
+            .handle(ToolInvocation {
+                session,
+                step_context: StepContext::for_test(Arc::clone(&turn)),
+                turn,
+                cancellation_token: tokio_util::sync::CancellationToken::new(),
+                tracker: Arc::new(Mutex::new(TurnDiffTracker::default())),
+                call_id: "invalid-lifecycle-signal".to_string(),
+                tool_name: ToolName::plain(TOOL_NAME),
+                source: ToolCallSource::Direct,
+                payload: ToolPayload::Function {
+                    arguments: arguments.to_string(),
+                },
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "invalid lifecycle payload was accepted: {arguments}"
+        );
     }
 }
 
