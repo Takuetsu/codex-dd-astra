@@ -43,7 +43,8 @@ impl ChatWidget {
             family: current_family,
             effort: current_effort,
         };
-        let route = implementation_floor(complexity_class);
+        let route = implementation_floor(complexity_class)
+            .for_preference(self.adaptive_effort.starting_family);
         let decision = if route == current_route {
             AdaptivePendingDecision::ContinueSameRoute
         } else if route.family == current_route.family {
@@ -114,7 +115,8 @@ impl ChatWidget {
                 AdaptivePendingDecision::EnterMechanicalValidation,
             ),
             AdaptiveImplementationPhase::Implementation => {
-                let floor = implementation_floor(complexity_class);
+                let floor = implementation_floor(complexity_class)
+                    .for_preference(self.adaptive_effort.starting_family);
                 (
                     stronger_route(current_route, floor).unwrap_or(floor),
                     AdaptivePendingDecision::ResumeImplementation,

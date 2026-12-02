@@ -9,6 +9,14 @@ pub(crate) enum AdaptiveFamily {
     Sol,
     Sol61,
     Astra,
+    Sol62,
+    Astra62,
+}
+
+impl AdaptiveFamily {
+    pub(crate) fn uses_gpt62(self) -> bool {
+        matches!(self, Self::Sol62 | Self::Astra62)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,6 +32,19 @@ pub(crate) enum AdaptiveEffort {
 pub(crate) struct AdaptiveRoute {
     pub(crate) family: AdaptiveFamily,
     pub(crate) effort: AdaptiveEffort,
+}
+
+impl AdaptiveRoute {
+    pub(crate) fn for_preference(mut self, preference: Option<AdaptiveFamily>) -> Self {
+        if preference.is_some_and(AdaptiveFamily::uses_gpt62) {
+            self.family = match self.family {
+                AdaptiveFamily::Sol | AdaptiveFamily::Sol61 => AdaptiveFamily::Sol62,
+                AdaptiveFamily::Astra => AdaptiveFamily::Astra62,
+                family => family,
+            };
+        }
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,19 +140,17 @@ pub(crate) fn initial_route(_starting_family: AdaptiveFamily) -> AdaptiveRoute {
     route(AdaptiveFamily::Luna, AdaptiveEffort::Low)
 }
 
-/// Advance through the single automatic ladder. The preference does not remove lower rungs.
+/// Advance through the automatic ladder for the selected model generation.
 pub(crate) fn next_route(
-    _starting_family: AdaptiveFamily,
+    starting_family: AdaptiveFamily,
     current_route: AdaptiveRoute,
 ) -> AdaptiveTransition {
-    let Some(current_index) = AUTOMATIC_LADDER
-        .iter()
-        .position(|route| *route == current_route)
-    else {
+    let ladder = route_ladder(starting_family);
+    let Some(current_index) = ladder.iter().position(|route| *route == current_route) else {
         return AdaptiveTransition::InvalidState;
     };
 
-    let Some(next_route) = AUTOMATIC_LADDER.get(current_index + 1).copied() else {
+    let Some(next_route) = ladder.get(current_index + 1).copied() else {
         return AdaptiveTransition::Blocked;
     };
 
@@ -145,13 +164,29 @@ pub(crate) fn next_route(
 /// Returns the stronger of two legal automatic routes. Lifecycle re-entry uses this to restore the
 /// complexity floor without discarding a stronger route already justified by trusted pressure.
 pub(crate) fn stronger_route(first: AdaptiveRoute, second: AdaptiveRoute) -> Option<AdaptiveRoute> {
-    let first_index = AUTOMATIC_LADDER.iter().position(|route| *route == first)?;
-    let second_index = AUTOMATIC_LADDER.iter().position(|route| *route == second)?;
+    let family = if first.family.uses_gpt62() {
+        first.family
+    } else {
+        second.family
+    };
+    let ladder = route_ladder(family);
+    let first = first.for_preference(Some(family));
+    let second = second.for_preference(Some(family));
+    let first_index = ladder.iter().position(|route| *route == first)?;
+    let second_index = ladder.iter().position(|route| *route == second)?;
     Some(if first_index >= second_index {
         first
     } else {
         second
     })
+}
+
+fn route_ladder(family: AdaptiveFamily) -> &'static [AdaptiveRoute] {
+    if family.uses_gpt62() {
+        &GPT62_AUTOMATIC_LADDER
+    } else {
+        &AUTOMATIC_LADDER
+    }
 }
 
 /// The automatic ladder ends at Astra Max. Ultra remains separately gated and is not part of this
@@ -173,6 +208,20 @@ const AUTOMATIC_LADDER: [AdaptiveRoute; 14] = [
     route(AdaptiveFamily::Astra, AdaptiveEffort::Max),
 ];
 
+const GPT62_AUTOMATIC_LADDER: [AdaptiveRoute; 11] = [
+    route(AdaptiveFamily::Luna, AdaptiveEffort::Low),
+    route(AdaptiveFamily::Luna, AdaptiveEffort::Medium),
+    route(AdaptiveFamily::Luna, AdaptiveEffort::High),
+    route(AdaptiveFamily::Sol62, AdaptiveEffort::Low),
+    route(AdaptiveFamily::Sol62, AdaptiveEffort::Medium),
+    route(AdaptiveFamily::Sol62, AdaptiveEffort::High),
+    route(AdaptiveFamily::Astra62, AdaptiveEffort::Low),
+    route(AdaptiveFamily::Astra62, AdaptiveEffort::Medium),
+    route(AdaptiveFamily::Astra62, AdaptiveEffort::High),
+    route(AdaptiveFamily::Astra62, AdaptiveEffort::XHigh),
+    route(AdaptiveFamily::Astra62, AdaptiveEffort::Max),
+];
+
 const fn route(family: AdaptiveFamily, effort: AdaptiveEffort) -> AdaptiveRoute {
     AdaptiveRoute { family, effort }
 }
@@ -181,6 +230,39 @@ const fn route(family: AdaptiveFamily, effort: AdaptiveEffort) -> AdaptiveRoute 
 mod tests {
     use super::*;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn gpt62_preference_escalates_on_the_gpt62_ladder() {
+        use AdaptiveFamily::Astra62;
+        use AdaptiveFamily::Sol62;
+        use AdaptiveTransition::EscalateModel;
+
+        assert_eq!(initial_route(Astra62), LUNA_LOW);
+        assert_eq!(
+            next_route(Astra62, LUNA_HIGH),
+            EscalateModel(route(Sol62, AdaptiveEffort::Low)),
+        );
+        assert_eq!(
+            next_route(Sol62, route(Sol62, AdaptiveEffort::High)),
+            EscalateModel(route(Astra62, AdaptiveEffort::Low)),
+        );
+        assert_eq!(
+            stronger_route(route(Sol62, AdaptiveEffort::High), SOL61_LOW),
+            Some(route(Sol62, AdaptiveEffort::High)),
+        );
+        assert_eq!(
+            next_route(Astra62, route(Astra62, AdaptiveEffort::Max)),
+            AdaptiveTransition::Blocked,
+        );
+        assert_eq!(
+            next_route(Astra62, SOL61_LOW),
+            AdaptiveTransition::InvalidState,
+        );
+        assert_eq!(
+            next_route(AdaptiveFamily::Astra, LUNA_HIGH),
+            EscalateModel(SOL_LOW)
+        );
+    }
 
     const LUNA_LOW: AdaptiveRoute = route(AdaptiveFamily::Luna, AdaptiveEffort::Low);
     const LUNA_MEDIUM: AdaptiveRoute = route(AdaptiveFamily::Luna, AdaptiveEffort::Medium);

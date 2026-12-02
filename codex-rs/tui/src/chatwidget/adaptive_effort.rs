@@ -173,6 +173,8 @@ impl AdaptiveFamily {
             "terra" | "sol" => Some(Self::Sol),
             "sol61" => Some(Self::Sol61),
             "astra" => Some(Self::Astra),
+            "sol62" => Some(Self::Sol62),
+            "astra62" => Some(Self::Astra62),
             _ => None,
         }
     }
@@ -183,7 +185,21 @@ impl AdaptiveFamily {
             Self::Sol => "gpt-6-sol",
             Self::Sol61 => "gpt-6.1-sol",
             Self::Astra => "gpt-6-astra",
+            Self::Sol62 => "gpt-6.2-sol",
+            Self::Astra62 => "gpt-6.2-astra",
         }
+    }
+
+    pub(crate) fn catalog_supports_preference(
+        self,
+        catalog: &[codex_protocol::openai_models::ModelPreset],
+    ) -> bool {
+        !self.uses_gpt62()
+            || [Self::Sol62, Self::Astra62].into_iter().all(|family| {
+                catalog
+                    .iter()
+                    .any(|model| model.model == family.model() && model.show_in_picker)
+            })
     }
 }
 
@@ -208,7 +224,8 @@ impl AdaptiveEffortState {
                 .map(implementation_floor)
                 .unwrap_or_else(default_initial_route),
             AdaptiveWorkerRole::Unspecified | AdaptiveWorkerRole::Repair => default_initial_route(),
-        };
+        }
+        .for_preference(self.starting_family);
         // Preserve the same pinned source for the automatically spawned independent
         // validation of this exact scope, never for an unrelated fresh assignment.
         let assignment_preflight = if self.worker_assignment_locked
@@ -482,6 +499,8 @@ impl AdaptiveEffortState {
             AdaptiveFamily::Sol => "sol",
             AdaptiveFamily::Sol61 => "sol61",
             AdaptiveFamily::Astra => "astra",
+            AdaptiveFamily::Sol62 => "sol62",
+            AdaptiveFamily::Astra62 => "astra62",
         };
         let effort_name = |effort: AdaptiveEffort| match effort {
             AdaptiveEffort::Low => "low",
@@ -791,11 +810,18 @@ impl ChatWidget {
                 });
             }
             family => match AdaptiveFamily::parse(family) {
-                Some(preferred_family) => {
+                Some(preferred_family)
+                    if preferred_family.catalog_supports_preference(&self.model_catalog().models) =>
+                {
                     self.activate_adaptive_family(preferred_family, true);
                 }
+                Some(_) => self.add_error_message(
+                    "The GPT-6.2 adaptive ladder requires both GPT-6.2 Astra and GPT-6.2 Sol in /model."
+                        .to_string(),
+                ),
                 None => self.add_error_message(
-                    "Usage: /adaptive [luna|sol|astra|status|pause|resume|off|reset]".to_string(),
+                    "Usage: /adaptive [luna|sol|sol61|astra|sol62|astra62|status|pause|resume|off|reset]"
+                        .to_string(),
                 ),
             },
         }
@@ -883,6 +909,8 @@ impl ChatWidget {
             Some(AdaptiveFamily::Sol) => "Sol",
             Some(AdaptiveFamily::Sol61) => "Sol 6.1",
             Some(AdaptiveFamily::Astra) => "Astra",
+            Some(AdaptiveFamily::Sol62) => "Sol 6.2",
+            Some(AdaptiveFamily::Astra62) => "Astra 6.2",
             None => "-",
         };
         let effort = match state.current_effort {
@@ -981,7 +1009,7 @@ impl ChatWidget {
                 {
                     mechanical_validation_route(state.budget_mode)
                 } else {
-                    implementation_floor(class)
+                    implementation_floor(class).for_preference(state.starting_family)
                 };
                 let effort = match route.effort {
                     AdaptiveEffort::Low => "Low",

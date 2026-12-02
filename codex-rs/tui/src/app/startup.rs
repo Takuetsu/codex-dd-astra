@@ -375,6 +375,13 @@ impl App {
         }
         let mut model = startup_model(&config, &bootstrap, startup_defaults.server_defaults_read);
         let available_models = bootstrap.available_models;
+        if adaptive_family
+            .is_some_and(|family| !family.catalog_supports_preference(&available_models))
+        {
+            color_eyre::eyre::bail!(
+                "The GPT-6.2 adaptive ladder requires both GPT-6.2 Astra and GPT-6.2 Sol in the active model catalog."
+            );
+        }
         let remote_connection = crate::status::remote_connection::remote_connection_status_value(
             &app_server_target,
             app_server.server_version(),
